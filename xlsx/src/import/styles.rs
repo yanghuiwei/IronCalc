@@ -109,7 +109,7 @@ pub(super) fn load_styles<R: Read + std::io::Seek>(
         .filter(|n| n.has_tag_name("numFmts"))
         .collect::<Vec<Node>>();
     if num_fmts_nodes.len() == 1 {
-        for num_fmt in num_fmts_nodes[0].children() {
+        for num_fmt in num_fmts_nodes[0].children().filter(|n| n.is_element()) {
             let num_fmt_id = get_number(num_fmt, "numFmtId");
             let format_code = num_fmt.attribute("formatCode").unwrap_or("").to_string();
             num_fmts.push(NumFmt {
@@ -122,13 +122,15 @@ pub(super) fn load_styles<R: Read + std::io::Seek>(
     let mut fonts = Vec::new();
     // `<fonts>` is optional in ECMA-376; an absent one means the workbook has no font records at
     // all, so fall back to the single default font (index 0 is what every `xf` references).
-    let font_nodes = style_sheet
-        .children()
-        .find(|n| n.has_tag_name("fonts"));
+    let font_nodes = style_sheet.children().find(|n| n.has_tag_name("fonts"));
     if font_nodes.is_none() {
         fonts.push(Font::default());
     }
-    for font in font_nodes.into_iter().flat_map(|n| n.children()) {
+    for font in font_nodes
+        .into_iter()
+        .flat_map(|n| n.children())
+        .filter(|n| n.is_element())
+    {
         let mut sz = 11;
         let mut name = "Inter".to_string();
         // NOTE: In Excel you can have simple underline or double underline
@@ -145,7 +147,7 @@ pub(super) fn load_styles<R: Read + std::io::Seek>(
         let mut color: Color = Color::None;
         let mut family = 2;
         let mut scheme = FontScheme::default();
-        for feature in font.children() {
+        for feature in font.children().filter(|n| n.is_element()) {
             match feature.tag_name().name() {
                 "sz" => {
                     sz = feature
@@ -212,13 +214,15 @@ pub(super) fn load_styles<R: Read + std::io::Seek>(
     let mut fills = Vec::new();
     // Optional in ECMA-376. Absent ⇒ no fills; seed the default (index 0, the "no fill" that every
     // `xf` references) so downstream `fill_id` lookups stay in bounds.
-    let fill_nodes = style_sheet
-        .children()
-        .find(|n| n.has_tag_name("fills"));
+    let fill_nodes = style_sheet.children().find(|n| n.has_tag_name("fills"));
     if fill_nodes.is_none() {
         fills.push(Fill::default());
     }
-    for fill in fill_nodes.into_iter().flat_map(|n| n.children()) {
+    for fill in fill_nodes
+        .into_iter()
+        .flat_map(|n| n.children())
+        .filter(|n| n.is_element())
+    {
         let pattern_fill = fill
             .children()
             .filter(|n| n.has_tag_name("patternFill"))
@@ -233,7 +237,7 @@ pub(super) fn load_styles<R: Read + std::io::Seek>(
 
         let mut fg_color = Color::None;
         let mut bg_color = Color::None;
-        for feature in pattern_fill.children() {
+        for feature in pattern_fill.children().filter(|n| n.is_element()) {
             match feature.tag_name().name() {
                 "fgColor" => {
                     fg_color = get_color_indexed(feature, theme, indexed)?;
@@ -260,13 +264,15 @@ pub(super) fn load_styles<R: Read + std::io::Seek>(
     let mut borders = Vec::new();
     // Optional in ECMA-376. Absent ⇒ no borders; seed the default empty border at index 0 so
     // downstream `border_id` lookups stay in bounds.
-    let border_nodes = style_sheet
-        .children()
-        .find(|n| n.has_tag_name("borders"));
+    let border_nodes = style_sheet.children().find(|n| n.has_tag_name("borders"));
     if border_nodes.is_none() {
         borders.push(Border::default());
     }
-    for border in border_nodes.into_iter().flat_map(|n| n.children()) {
+    for border in border_nodes
+        .into_iter()
+        .flat_map(|n| n.children())
+        .filter(|n| n.is_element())
+    {
         let diagonal_up = get_bool_false(border, "diagonal_up");
         let diagonal_down = get_bool_false(border, "diagonal_down");
         let left = get_border(border, "left", theme, indexed)?;
@@ -294,7 +300,12 @@ pub(super) fn load_styles<R: Read + std::io::Seek>(
     if cell_style_xfs_nodes.is_empty() {
         cell_style_xfs.push(CellStyleXfs::default());
     }
-    for xfs in cell_style_xfs_nodes.first().into_iter().flat_map(|n| n.children()) {
+    for xfs in cell_style_xfs_nodes
+        .first()
+        .into_iter()
+        .flat_map(|n| n.children())
+        .filter(|n| n.is_element())
+    {
         let num_fmt_id = get_number(xfs, "numFmtId");
         let font_id = get_number(xfs, "fontId");
         let fill_id = get_number(xfs, "fillId");
@@ -330,7 +341,12 @@ pub(super) fn load_styles<R: Read + std::io::Seek>(
         .children()
         .filter(|n| n.has_tag_name("cellStyles"))
         .collect::<Vec<Node>>();
-    for cell_style in cell_style_nodes.first().into_iter().flat_map(|n| n.children()) {
+    for cell_style in cell_style_nodes
+        .first()
+        .into_iter()
+        .flat_map(|n| n.children())
+        .filter(|n| n.is_element())
+    {
         let name = get_attribute(&cell_style, "name")?.to_string();
         let xf_id = get_number(cell_style, "xfId");
         let builtin_id = get_number(cell_style, "builtinId");
@@ -358,7 +374,12 @@ pub(super) fn load_styles<R: Read + std::io::Seek>(
     if cell_xfs_nodes.is_empty() {
         cell_xfs.push(CellXfs::default());
     }
-    for xfs in cell_xfs_nodes.first().into_iter().flat_map(|n| n.children()) {
+    for xfs in cell_xfs_nodes
+        .first()
+        .into_iter()
+        .flat_map(|n| n.children())
+        .filter(|n| n.is_element())
+    {
         // `xfId` is optional on a cellXfs <xf> (it references cellStyleXfs;
         // many Excel/LibreOffice files omit it). Default to 0 when absent.
         let xf_id = xfs
@@ -494,7 +515,7 @@ pub(super) fn parse_dxf(
         match child.tag_name().name() {
             "font" => {
                 let mut f = DxfFont::default();
-                for feat in child.children() {
+                for feat in child.children().filter(|n| n.is_element()) {
                     match feat.tag_name().name() {
                         "color" => {
                             f.color = get_color_indexed(feat, theme, indexed)?;
@@ -533,7 +554,7 @@ pub(super) fn parse_dxf(
                     let pf = pattern_fill_nodes[0];
                     let mut fg_color = Color::None;
                     let mut bg_color = Color::None;
-                    for feat in pf.children() {
+                    for feat in pf.children().filter(|n| n.is_element()) {
                         match feat.tag_name().name() {
                             "fgColor" => fg_color = get_color_indexed(feat, theme, indexed)?,
                             "bgColor" => bg_color = get_color_indexed(feat, theme, indexed)?,
@@ -792,5 +813,35 @@ mod indexed_color_tests {
         let styles = load_styles(&mut archive, &Theme::default()).unwrap();
         assert_eq!(styles.cell_xfs.len(), 1);
         assert!(styles.cell_styles.is_empty());
+    }
+
+    // Pretty-printed exporters (DingTalk, etc.) put newline/indent text nodes between the child
+    // elements of style collections. Those whitespace nodes are not entries: they must not fail
+    // required-attribute lookups (`<cellStyle>`'s `name`) or shift indices by pushing synthetic
+    // defaults for `<font>`, `<fill>`, `<border>` and `<xf>`.
+    #[test]
+    fn whitespace_between_style_collection_entries_is_ignored() {
+        let xml = concat!(
+            "<styleSheet>\n",
+            "  <fonts count=\"1\">\n    <font>\n      <sz val=\"11\"/>\n      <name val=\"Calibri\"/>\n    </font>\n  </fonts>\n",
+            "  <fills count=\"2\">\n    <fill><patternFill patternType=\"none\"/></fill>\n    <fill><patternFill patternType=\"gray125\"/></fill>\n  </fills>\n",
+            "  <borders count=\"1\">\n    <border><left/><right/><top/><bottom/><diagonal/></border>\n  </borders>\n",
+            "  <cellStyleXfs count=\"1\">\n    <xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/>\n  </cellStyleXfs>\n",
+            "  <cellXfs count=\"1\">\n    <xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>\n  </cellXfs>\n",
+            "  <cellStyles count=\"2\">\n    <cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/>\n    <cellStyle name=\"Hyperlink\" xfId=\"1\" builtinId=\"8\"/>\n  </cellStyles>\n",
+            "</styleSheet>\n",
+        );
+        let mut archive = archive_of(xml);
+        let styles = load_styles(&mut archive, &Theme::default()).unwrap();
+        assert_eq!(styles.fonts.len(), 1);
+        assert_eq!(styles.fonts[0].name, "Calibri");
+        assert_eq!(styles.fills.len(), 2);
+        assert_eq!(styles.borders.len(), 1);
+        assert_eq!(styles.cell_style_xfs.len(), 1);
+        assert_eq!(styles.cell_xfs.len(), 1);
+        assert_eq!(styles.cell_styles.len(), 2);
+        assert_eq!(styles.cell_styles[0].name, "Normal");
+        assert_eq!(styles.cell_styles[1].name, "Hyperlink");
+        assert_eq!(styles.cell_styles[1].xf_id, 1);
     }
 }
