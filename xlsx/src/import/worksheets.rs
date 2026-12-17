@@ -140,7 +140,7 @@ fn load_columns(ws: Node) -> Result<Vec<Col>, XlsxError> {
         .filter(|n| n.has_tag_name("cols"))
         .collect::<Vec<Node>>();
     if columns.len() == 1 {
-        for col in columns[0].children() {
+        for col in columns[0].children().filter(|n| n.is_element()) {
             let min = get_attribute(&col, "min")?;
             let min = min.parse::<i32>()?;
             let max = get_attribute(&col, "max")?;
@@ -176,7 +176,7 @@ fn load_merge_cells(ws: Node) -> Result<Vec<String>, XlsxError> {
         .filter(|n| n.has_tag_name("mergeCells"))
         .collect::<Vec<Node>>();
     if merge_cells_nodes.len() == 1 {
-        for merge_cell in merge_cells_nodes[0].children() {
+        for merge_cell in merge_cells_nodes[0].children().filter(|n| n.is_element()) {
             let reference = get_attribute(&merge_cell, "ref")?.to_string();
             merge_cells.push(reference);
         }
@@ -223,7 +223,7 @@ fn load_comments<R: Read + std::io::Seek>(
         .filter(|n| n.has_tag_name("commentList"))
         .collect::<Vec<Node>>();
     if comment_list.len() == 1 {
-        for comment in comment_list[0].children() {
+        for comment in comment_list[0].children().filter(|n| n.is_element()) {
             let text = comment
                 .descendants()
                 .filter(|n| n.has_tag_name("t"))
@@ -794,7 +794,7 @@ pub(super) fn load_sheet<R: Read + std::io::Seek>(
     // Cells part of an array formula
     let mut array_cell = HashMap::new();
 
-    for row in sheet_data_nodes.children() {
+    for row in sheet_data_nodes.children().filter(|n| n.is_element()) {
         // This is the row number 1-indexed
         let mut row_index = match get_attribute(&row, "r") {
             Ok(s) => Some(s.parse::<i32>()?),
@@ -856,7 +856,7 @@ pub(super) fn load_sheet<R: Read + std::io::Seek>(
         // cm: cell metadata (used for dynamic arrays)
         // vm: value metadata (used for #SPILL! and #CALC! errors)
         // ph: Show Phonetic, unused
-        for cell in row.children() {
+        for cell in row.children().filter(|n| n.is_element()) {
             let cell_ref = get_attribute(&cell, "r")?;
             let (r_index, column_index) = parse_cell_reference(cell_ref).map_err(XlsxError::Xml)?;
             // Update the row_index if it was not set before
@@ -1276,5 +1276,65 @@ mod tests {
         assert!(cell_reference.is_ok());
         let cell_reference = cell_reference.unwrap();
         assert_eq!(cell_reference.sheet, "📈 Overview");
+    }
+
+    // Pretty-printed sheet XML (NPOI SXSSFWorkbook writes `<row r="1">\n<c .../>`) has
+    // newline/indent text nodes between a `<row>` and its `<c>` children. Those whitespace
+    // nodes are not cells: they must not hit the required `r` attribute lookup, which used
+    // to fail the whole import with `Missing "r" XML attribute`.
+    #[test]
+    fn whitespace_between_row_cells_is_ignored() {
+        use crate::import::worksheets::{load_sheet, SheetSettings};
+        use ironcalc_base::types::{Cell, SheetState, Theme};
+        use std::collections::HashMap;
+        use std::io::{Cursor, Write};
+
+        let sheet = concat!(
+            "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\n",
+            "  <sheetData>\n",
+            "    <row r=\"1\">\n",
+            "      <c r=\"A1\" t=\"inlineStr\"><is><t>hello</t></is></c>\n",
+            "    </row>\n",
+            "    <row r=\"2\">\n",
+            "      <c r=\"A2\" t=\"inlineStr\"><is><t>world</t></is></c>\n",
+            "    </row>\n",
+            "  </sheetData>\n",
+            "</worksheet>\n",
+        );
+        let mut buf = Vec::new();
+        {
+            let mut zw = zip::ZipWriter::new(Cursor::new(&mut buf));
+            zw.start_file("xl/worksheets/sheet1.xml", zip::write::FileOptions::default())
+                .unwrap();
+            zw.write_all(sheet.as_bytes()).unwrap();
+            zw.finish().unwrap();
+        }
+        let mut archive = zip::ZipArchive::new(Cursor::new(buf)).unwrap();
+        let settings = SheetSettings {
+            id: 1,
+            name: "Sheet1".to_string(),
+            state: SheetState::Visible,
+            comments: vec![],
+        };
+        let mut shared_strings = Vec::new();
+        let (worksheet, _) = load_sheet(
+            &mut archive,
+            "xl/worksheets/sheet1.xml",
+            settings,
+            &["Sheet1".to_string()],
+            &HashMap::new(),
+            &mut shared_strings,
+            vec![],
+            &Theme::default(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+
+        let text_of = |row: i32, col: i32| match worksheet.sheet_data[&row][&col] {
+            Cell::SharedString { si, .. } => shared_strings[si as usize].clone(),
+            _ => panic!("expected shared string cell"),
+        };
+        assert_eq!(text_of(1, 1), "hello");
+        assert_eq!(text_of(2, 1), "world");
     }
 }
