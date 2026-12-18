@@ -1,4 +1,5 @@
 mod conditional_formatting;
+mod fast_sheet;
 mod metadata;
 pub(crate) mod shared_strings;
 mod styles;
@@ -27,7 +28,7 @@ use ironcalc_base::{
 
 use crate::error::XlsxError;
 
-use shared_strings::read_shared_strings;
+use shared_strings::{read_shared_strings, SharedStrings};
 
 use metadata::load_metadata;
 use styles::load_styles;
@@ -96,8 +97,19 @@ fn load_xlsx_from_reader<R: Read + std::io::Seek>(
 ) -> Result<Workbook, XlsxError> {
     let mut archive = zip::ZipArchive::new(reader)?;
 
-    let mut shared_strings = read_shared_strings(&mut archive)?;
+    let prof = std::env::var_os("FC_LOAD_PROFILE").is_some();
+    let t_all = std::time::Instant::now();
+    let mut t = std::time::Instant::now();
+    let mut shared_strings = SharedStrings::new(read_shared_strings(&mut archive)?);
+    if prof {
+        eprintln!("[load] shared_strings {:?}", t.elapsed());
+        t = std::time::Instant::now();
+    }
     let mut workbook = load_workbook(&mut archive)?;
+    if prof {
+        eprintln!("[load] workbook {:?}", t.elapsed());
+        t = std::time::Instant::now();
+    }
     let rels = load_relationships(&mut archive)?;
     let theme_path = resolve_theme_path(&rels);
     let theme = theme::load(&mut archive, theme_path.as_deref());
@@ -106,6 +118,10 @@ fn load_xlsx_from_reader<R: Read + std::io::Seek>(
     // stored in x14 `extLst` extensions carry inline `<x14:dxf>` formats that we
     // append to `styles.dxfs`, referencing them back by index from the rule.
     let mut styles = load_styles(&mut archive, &theme)?;
+    if prof {
+        eprintln!("[load] styles {:?}", t.elapsed());
+        t = std::time::Instant::now();
+    }
     let (worksheets, selected_sheet) = load_sheets(
         &mut archive,
         &rels,
@@ -115,6 +131,10 @@ fn load_xlsx_from_reader<R: Read + std::io::Seek>(
         &theme,
         &mut styles.dxfs,
     )?;
+    if prof {
+        eprintln!("[load] sheets {:?}", t.elapsed());
+        t = std::time::Instant::now();
+    }
     // reparse formulas in defined names, since they may refer to sheets and tables that have been loaded
     let worksheet_names = worksheets
         .iter()
@@ -146,8 +166,12 @@ fn load_xlsx_from_reader<R: Read + std::io::Seek>(
             window_height: 600,
         },
     );
+    if prof {
+        eprintln!("[load] sheets done, misc/metadata {:?}", t.elapsed());
+        eprintln!("[load] total load_xlsx_from_reader {:?}", t_all.elapsed());
+    }
     Ok(Workbook {
-        shared_strings,
+        shared_strings: shared_strings.into_vec(),
         defined_names: workbook.defined_names,
         worksheets,
         styles,
@@ -196,8 +220,19 @@ pub fn load_from_xlsx<'a>(
     tz: &str,
     language: &'a str,
 ) -> Result<Model<'a>, XlsxError> {
+    let prof = std::env::var_os("FC_LOAD_PROFILE").is_some();
+    let t0 = std::time::Instant::now();
     let workbook = load_from_excel(file_name, locale, tz)?;
-    Model::from_workbook(workbook, language).map_err(XlsxError::Workbook)
+    let t1 = std::time::Instant::now();
+    let model = Model::from_workbook(workbook, language).map_err(XlsxError::Workbook)?;
+    if prof {
+        eprintln!(
+            "[load] load_from_excel {:?}, from_workbook {:?}",
+            t1 - t0,
+            t1.elapsed()
+        );
+    }
+    Ok(model)
 }
 
 /// Loads a [Model] from an `ic` file (a file in the IronCalc internal representation)

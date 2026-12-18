@@ -1,8 +1,51 @@
+use std::collections::HashMap;
 use std::io::Read;
 
 use roxmltree::Node;
 
 use crate::error::XlsxError;
+
+/// The shared-string table while importing: the ordered `items` vector the model stores
+/// (`Cell::SharedString { si }` indexes into it) plus an O(1) dedup `index`.
+///
+/// The importer used to dedup every inline/`str` cell with a linear scan of the vector
+/// (`shared_strings.iter().position(...)`), which is O(cells × strings) — quadratic on
+/// export-style sheets whose hundreds of thousands of cells are all inline strings.
+pub(crate) struct SharedStrings {
+    items: Vec<String>,
+    index: HashMap<String, i32>,
+}
+
+impl SharedStrings {
+    pub(crate) fn new(items: Vec<String>) -> Self {
+        let mut index: HashMap<String, i32> = HashMap::with_capacity(items.len());
+        for (i, s) in items.iter().enumerate() {
+            // First occurrence wins — matches the old linear `.position()` result when the
+            // source table happens to contain duplicates.
+            index.entry(s.clone()).or_insert(i as i32);
+        }
+        Self { items, index }
+    }
+
+    pub(crate) fn intern_owned(&mut self, s: String) -> i32 {
+        if let Some(&i) = self.index.get(&s) {
+            return i;
+        }
+        let idx = self.items.len() as i32;
+        self.index.insert(s.clone(), idx);
+        self.items.push(s);
+        idx
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get(&self, i: usize) -> &str {
+        &self.items[i]
+    }
+
+    pub(crate) fn into_vec(self) -> Vec<String> {
+        self.items
+    }
+}
 
 /// Reads the list of shared strings in an Excel workbook
 /// Note than in IronCalc we lose _internal_ styling of a string

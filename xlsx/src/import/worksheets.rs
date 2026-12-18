@@ -24,7 +24,8 @@ use crate::error::XlsxError;
 
 use super::{
     conditional_formatting::load_conditional_formatting,
-    shared_strings::decode_xlsx_escapes,
+    fast_sheet::parse_sheet_data,
+    shared_strings::{decode_xlsx_escapes, SharedStrings},
     tables::load_table,
     util::{get_attribute, get_bool_false, get_color, get_number},
 };
@@ -335,7 +336,7 @@ fn get_cell_from_excel(
     formula_index: i32,
     sheet_name: &str,
     cell_ref: &str,
-    shared_strings: &mut Vec<String>,
+    shared_strings: &mut SharedStrings,
     rich_text_inline: Option<String>,
     anchor_cell: Option<(i32, i32)>,
     array_kind: CellArrayKind,
@@ -414,12 +415,7 @@ fn get_cell_from_excel(
             },
             "str" => {
                 let s = decode_xlsx_escapes(cell_value.unwrap_or(""));
-                let si = if let Some(i) = shared_strings.iter().position(|r| r == &s) {
-                    i
-                } else {
-                    shared_strings.push(s.clone());
-                    shared_strings.len() - 1
-                } as i32;
+                let si = shared_strings.intern_owned(s.clone());
 
                 if let Some(anchor) = anchor_cell {
                     Cell::SpillCell {
@@ -441,12 +437,7 @@ fn get_cell_from_excel(
             }
             "inlineStr" => {
                 let s = rich_text_inline.unwrap_or_default();
-                let si = if let Some(i) = shared_strings.iter().position(|r| r == &s) {
-                    i
-                } else {
-                    shared_strings.push(s.to_string());
-                    shared_strings.len() - 1
-                } as i32;
+                let si = shared_strings.intern_owned(s);
 
                 Cell::SharedString { si, s: cell_style }
             }
@@ -735,6 +726,262 @@ pub(super) struct SheetSettings {
     pub comments: Vec<Comment>,
 }
 
+/// Worksheets at least this large take the direct [`super::fast_sheet`] byte scanner instead of
+/// a full roxmltree DOM; smaller ones keep the DOM path (their cost is negligible).
+const FAST_SHEET_MIN_BYTES: usize = 256 * 1024;
+
+/// Locates the inner content of `<sheetData>…</sheetData>`: returns
+/// `(inner_start, inner_end, tag_start, tag_end)` where `text[inner_start..inner_end]` is the
+/// payload and `text[tag_start..tag_end]` spans the whole element (used to build the skeleton).
+fn locate_sheet_data(text: &str) -> Option<(usize, usize, usize, usize)> {
+    let b = text.as_bytes();
+    let tag_start = text.find("<sheetData")?;
+    let after = *b.get(tag_start + 10)?;
+    if !(after == b'>' || after.is_ascii_whitespace() || after == b'/') {
+        return None;
+    }
+    let gt = tag_start + text[tag_start..].find('>')?;
+    if b[gt - 1] == b'/' {
+        return None;
+    }
+    let inner_start = gt + 1;
+    let close_rel = text[inner_start..].find("</sheetData>")?;
+    let inner_end = inner_start + close_rel;
+    let tag_end = inner_end + "</sheetData>".len();
+    Some((inner_start, inner_end, tag_start, tag_end))
+}
+
+/// Allocation-free A1 reference parser for sheet cell refs; accepts the same syntax and range
+/// limits as `parse_reference_a1` for valid references.
+fn parse_cell_reference_fast(cell: &str) -> Result<(i32, i32), String> {
+    let err = || format!("Invalid cell reference: '{cell}'");
+    let bytes = cell.as_bytes();
+    let mut i = 0usize;
+    let mut col: i64 = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c.is_ascii_uppercase() {
+            col = col * 26 + (c - b'A' + 1) as i64;
+            i += 1;
+            if i > 3 {
+                return Err(err());
+            }
+        } else {
+            break;
+        }
+    }
+    if col < 1 || col > 16_384 || i == 0 {
+        return Err(err());
+    }
+    let mut row: i64 = 0;
+    let digits_start = i;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c.is_ascii_digit() {
+            row = row * 10 + (c - b'0') as i64;
+            if row > 1_048_576 {
+                return Err(err());
+            }
+            i += 1;
+        } else {
+            return Err(err());
+        }
+    }
+    if i == digits_start || row < 1 {
+        return Err(err());
+    }
+    Ok((row as i32, col as i32))
+}
+
+struct SheetStructure {
+    dimension: String,
+    sheet_view: SheetView,
+    cols: Vec<Col>,
+    color: Color,
+    merge_cells: Vec<String>,
+    conditional_formatting: Vec<ironcalc_base::cf_types::ConditionalFormatting>,
+}
+
+fn load_sheet_structure(
+    ws: Node,
+    theme: &Theme,
+    dxfs: &mut Vec<Dxf>,
+) -> Result<SheetStructure, XlsxError> {
+    Ok(SheetStructure {
+        dimension: load_dimension(ws),
+        sheet_view: get_sheet_view(ws),
+        cols: load_columns(ws)?,
+        color: load_sheet_color(ws, theme)?,
+        merge_cells: load_merge_cells(ws)?,
+        conditional_formatting: load_conditional_formatting(ws, theme, dxfs)?,
+    })
+}
+
+/// Fast open path for large formula-free worksheets (`<sheetData>` is scanned as bytes instead
+/// of materializing a DOM for the whole sheet). Returns `Ok(None)` when the sheet isn't eligible
+/// or the scanner meets an unsupported construct, in which case the caller runs the general DOM
+/// path over the same `text`.
+fn try_load_sheet_fast(
+    text: &str,
+    settings: &SheetSettings,
+    shared_strings: &mut SharedStrings,
+    theme: &Theme,
+    dxfs: &mut Vec<Dxf>,
+) -> Result<Option<(Worksheet, bool)>, XlsxError> {
+    if text.len() < FAST_SHEET_MIN_BYTES {
+        return Ok(None);
+    }
+    let Some((inner_start, inner_end, tag_start, tag_end)) = locate_sheet_data(text) else {
+        return Ok(None);
+    };
+    let region = &text[inner_start..inner_end];
+    if region.contains("<f") || region.contains("<![CDATA[") {
+        return Ok(None);
+    }
+    let Some(fast_rows) = parse_sheet_data(text, inner_start, inner_end) else {
+        return Ok(None);
+    };
+
+    let prof = std::env::var_os("FC_LOAD_PROFILE").is_some();
+    let t0 = std::time::Instant::now();
+
+    // Everything outside `<sheetData>` (dimension, views, cols, merges, conditional formats) is
+    // parsed from a skeleton where the payload is replaced by an empty `<sheetData/>`, so this
+    // DOM parse is tiny regardless of sheet size.
+    let skeleton = format!("{}{}{}", &text[..tag_start], "<sheetData/>", &text[tag_end..]);
+    let sdoc = roxmltree::Document::parse(&skeleton)?;
+    let sws = sdoc
+        .root()
+        .first_child()
+        .ok_or_else(|| XlsxError::Xml("Corrupt XML structure".to_string()))?;
+    let structure = load_sheet_structure(sws, theme, dxfs)?;
+
+    let sheet_name = &settings.name;
+    let sheet_id = settings.id;
+    let state = &settings.state;
+
+    let default_row_height = 14.5;
+    let mut rows = Vec::new();
+    let mut sheet_data = SheetData::new();
+    let mut cell_count = 0usize;
+
+    for fr in fast_rows {
+        if let Some(ri) = fr.r {
+            if fr.custom_height
+                || fr.custom_format
+                || fr.s != 0
+                || fr.ht.is_some()
+                || fr.hidden
+            {
+                rows.push(Row {
+                    r: ri,
+                    height: fr.ht.unwrap_or(default_row_height),
+                    s: fr.s,
+                    custom_height: fr.custom_height,
+                    custom_format: fr.custom_format,
+                    hidden: fr.hidden,
+                });
+            }
+        }
+        let mut row_index = fr.r;
+        let mut data_row: HashMap<i32, Cell> = HashMap::with_capacity(fr.cells.len());
+        for fc in fr.cells {
+            // A malformed reference falls back to the DOM path, which reports the same error the
+            // pre-fast-path importer did (and re-interns any strings already added above — the
+            // intern table maps them back to the same indices, so the fallback is consistent).
+            let Ok((r_index, column_index)) = parse_cell_reference_fast(fc.r) else {
+                return Ok(None);
+            };
+            if row_index.is_none() {
+                row_index = Some(r_index);
+            }
+            let cell_type = match fc.t {
+                Some(t) => t,
+                None => {
+                    if fc.v.is_none() {
+                        "empty"
+                    } else {
+                        "n"
+                    }
+                }
+            };
+            let cell = get_cell_from_excel(
+                fc.v.as_deref(),
+                fc.vm,
+                cell_type,
+                fc.s,
+                -1,
+                sheet_name,
+                fc.r,
+                shared_strings,
+                fc.inline.map(|c| c.into_owned()),
+                None,
+                CellArrayKind::None,
+            );
+            data_row.insert(column_index, cell);
+            cell_count += 1;
+        }
+        if let Some(row_index) = row_index {
+            sheet_data.insert(row_index, data_row);
+        } else {
+            return Err(XlsxError::Xml(
+                "Row without a row index (r attribute)".to_string(),
+            ));
+        }
+    }
+
+    let SheetStructure {
+        dimension,
+        sheet_view,
+        cols,
+        color,
+        merge_cells,
+        conditional_formatting,
+    } = structure;
+
+    let mut views = HashMap::new();
+    views.insert(
+        0,
+        WorksheetView {
+            row: sheet_view.selected_row,
+            column: sheet_view.selected_column,
+            range: sheet_view.range,
+            top_row: 1,
+            left_column: 1,
+        },
+    );
+
+    if prof {
+        eprintln!(
+            "[sheet {sheet_name}] fast path: {cell_count} cells, {} rows -> {:?}",
+            sheet_data.len(),
+            t0.elapsed()
+        );
+    }
+
+    Ok(Some((
+        Worksheet {
+            dimension,
+            cols,
+            rows,
+            shared_formulas: Vec::new(),
+            sheet_data,
+            name: sheet_name.to_string(),
+            sheet_id,
+            state: state.to_owned(),
+            color,
+            merge_cells,
+            comments: settings.comments.clone(),
+            frozen_rows: sheet_view.frozen_rows,
+            frozen_columns: sheet_view.frozen_columns,
+            show_grid_lines: sheet_view.show_grid_lines,
+            views,
+            conditional_formatting,
+        },
+        sheet_view.is_selected,
+    )))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn load_sheet<R: Read + std::io::Seek>(
     archive: &mut zip::read::ZipArchive<R>,
@@ -742,7 +989,7 @@ pub(super) fn load_sheet<R: Read + std::io::Seek>(
     settings: SheetSettings,
     worksheets: &[String],
     tables: &HashMap<String, Table>,
-    shared_strings: &mut Vec<String>,
+    shared_strings: &mut SharedStrings,
     defined_names: Vec<DefinedNameS>,
     theme: &Theme,
     dxfs: &mut Vec<Dxf>,
@@ -754,6 +1001,11 @@ pub(super) fn load_sheet<R: Read + std::io::Seek>(
     let mut file = archive.by_name(path)?;
     let mut text = String::new();
     file.read_to_string(&mut text)?;
+
+    if let Some(result) = try_load_sheet_fast(&text, &settings, shared_strings, theme, dxfs)? {
+        return Ok(result);
+    }
+
     let doc = roxmltree::Document::parse(&text)?;
     let ws = doc
         .root()
@@ -1194,7 +1446,7 @@ pub(super) fn load_sheets<R: Read + std::io::Seek>(
     rels: &HashMap<String, Relationship>,
     workbook: &WorkbookXML,
     tables: &mut HashMap<String, Table>,
-    shared_strings: &mut Vec<String>,
+    shared_strings: &mut SharedStrings,
     theme: &Theme,
     dxfs: &mut Vec<Dxf>,
 ) -> Result<(Vec<Worksheet>, u32), XlsxError> {
@@ -1284,6 +1536,7 @@ mod tests {
     // to fail the whole import with `Missing "r" XML attribute`.
     #[test]
     fn whitespace_between_row_cells_is_ignored() {
+        use crate::import::shared_strings::SharedStrings;
         use crate::import::worksheets::{load_sheet, SheetSettings};
         use ironcalc_base::types::{Cell, SheetState, Theme};
         use std::collections::HashMap;
@@ -1316,7 +1569,7 @@ mod tests {
             state: SheetState::Visible,
             comments: vec![],
         };
-        let mut shared_strings = Vec::new();
+        let mut shared_strings = SharedStrings::new(Vec::new());
         let (worksheet, _) = load_sheet(
             &mut archive,
             "xl/worksheets/sheet1.xml",
@@ -1331,7 +1584,7 @@ mod tests {
         .unwrap();
 
         let text_of = |row: i32, col: i32| match worksheet.sheet_data[&row][&col] {
-            Cell::SharedString { si, .. } => shared_strings[si as usize].clone(),
+            Cell::SharedString { si, .. } => shared_strings.get(si as usize).to_string(),
             _ => panic!("expected shared string cell"),
         };
         assert_eq!(text_of(1, 1), "hello");
